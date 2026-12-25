@@ -196,21 +196,27 @@ function updateCounts() {
 const ROW_HEIGHT = 8;
 const GAP = 16;
 
-// Viewport-derived grid width — no DOM read, zero forced reflow.
+// Layout viewport width. Not window.innerWidth: on iOS Safari it shrinks during
+// a pinch-zoom, which collapsed every card to a thin strip.
+function layoutWidth() {
+  return document.documentElement.clientWidth;
+}
+
+// Viewport-derived grid width, without measuring the grid itself.
 // Mirrors .portfolio { padding: 7rem 4vw; max-width: 1600px }.
 function estimateGridWidth() {
-  const vw = window.innerWidth;
+  const vw = layoutWidth();
   const padding = Math.round(vw * 0.04) * 2;
   return Math.min(vw - padding, 1600 - padding);
 }
 
 // Mirrors the CSS media queries to know col count + card span by viewport.
 function gridSpec(size) {
-  const vw = window.innerWidth;
+  const upTo = (px) => window.matchMedia(`(max-width: ${px}px)`).matches;
   let totalCols, spans;
-  if (vw <= 640)       { totalCols = 6; spans = { small: 3, normal: 3, large: 5 }; }
-  else if (vw <= 900)  { totalCols = 4; spans = { small: 2, normal: 2, large: 3 }; }
-  else if (vw <= 1200) { totalCols = 6; spans = { small: 2, normal: 3, large: 6 }; }
+  if (upTo(640))       { totalCols = 6; spans = { small: 3, normal: 3, large: 5 }; }
+  else if (upTo(900))  { totalCols = 4; spans = { small: 2, normal: 2, large: 3 }; }
+  else if (upTo(1200)) { totalCols = 6; spans = { small: 2, normal: 3, large: 6 }; }
   else                 { totalCols = 12; spans = { small: 2, normal: 3, large: 6 }; }
   return { totalCols, cardSpan: spans[size] || spans.normal };
 }
@@ -384,9 +390,29 @@ const lbTitle    = document.getElementById('lightbox-title');
 const lbCat      = document.getElementById('lightbox-cat');
 const lbFigure   = document.querySelector('.lightbox__figure');
 
-function openLightbox(i, originEl) {
+let lbToken   = 0;     // only the latest open/navigate call may reveal its image
+let lbLeaving = false; // figure is sliding out, or hidden waiting for its image
+
+// Swap the lightbox content; resolves once the new image is ready to paint.
+async function setLightboxContent(p) {
+  lbImg.src = 'assets/images/' + p.file;
+  lbImg.alt = p.title || '';
+  lbImg.classList.toggle('lightbox__img--light', p.bg === 'light');
+  lbTitle.textContent = p.title || 'Sans titre';
+  lbCat.textContent   = prettyCat(p.category);
+  try { await lbImg.decode(); } catch { /* load error or superseded: reveal anyway */ }
+}
+
+function preloadNeighbours(i) {
+  [-1, 1].forEach(d => {
+    const nb = currentList[(i + d + currentList.length) % currentList.length];
+    if (nb) { const img = new Image(); img.src = 'assets/images/' + nb.file; }
+  });
+}
+
+async function openLightbox(i, originEl) {
+  const token = ++lbToken;
   currentIdx = i;
-  const p = currentList[i];
 
   // Origin scale animation
   if (originEl) {
@@ -396,20 +422,15 @@ function openLightbox(i, originEl) {
     lightbox.style.transformOrigin = `${cx}px ${cy}px`;
   }
 
-  lbImg.src    = 'assets/images/' + p.file;
-  lbImg.alt    = p.title || '';
-  lbImg.classList.toggle('lightbox__img--light', p.bg === 'light');
-  lbTitle.textContent = p.title || 'Sans titre';
-  lbCat.textContent   = prettyCat(p.category);
-
+  lbLeaving = false;
+  lbFigure.style.animation = '';
+  lbImg.style.visibility = 'hidden'; // never flash the previously viewed image
   lightbox.classList.add('active');
   document.body.style.overflow = 'hidden';
+  preloadNeighbours(i);
 
-  // Preload neighbours
-  [-1, 1].forEach(d => {
-    const nb = currentList[(i + d + currentList.length) % currentList.length];
-    if (nb) { const img = new Image(); img.src = 'assets/images/' + nb.file; }
-  });
+  await setLightboxContent(currentList[i]);
+  if (token === lbToken) lbImg.style.visibility = '';
 }
 
 function closeLightbox() {
@@ -420,19 +441,27 @@ function closeLightbox() {
   }, { once: true });
 }
 
-function navigate(dir) {
-  // Slide the image
-  lbFigure.style.animation = `lbSlide${dir > 0 ? 'Left' : 'Right'} 0.2s ease forwards`;
-  lbFigure.addEventListener('animationend', () => {
-    currentIdx = (currentIdx + dir + currentList.length) % currentList.length;
-    const p = currentList[currentIdx];
-    lbImg.src            = 'assets/images/' + p.file;
-    lbImg.alt            = p.title || '';
-    lbTitle.textContent  = p.title || 'Sans titre';
-    lbCat.textContent    = prettyCat(p.category);
-    lbFigure.style.animation = `lbSlide${dir > 0 ? 'InRight' : 'InLeft'} 0.22s ease forwards`;
-    lbFigure.addEventListener('animationend', () => { lbFigure.style.animation = ''; }, { once: true });
-  }, { once: true });
+async function navigate(dir) {
+  const token = ++lbToken;
+  currentIdx = (currentIdx + dir + currentList.length) % currentList.length;
+  const p = currentList[currentIdx];
+  new Image().src = 'assets/images/' + p.file; // start fetching during the slide-out
+
+  // Slide the old image out (once, even when tapping fast)
+  if (!lbLeaving) {
+    lbLeaving = true;
+    lbFigure.style.animation = `lbSlide${dir > 0 ? 'Left' : 'Right'} 0.2s ease forwards`;
+  }
+  await Promise.allSettled(lbFigure.getAnimations().map(a => a.finished));
+  if (token !== lbToken) return;
+
+  // The figure stays hidden until the new image is decoded, then slides in
+  await setLightboxContent(p);
+  if (token !== lbToken) return;
+  lbImg.style.visibility = '';
+  lbLeaving = false;
+  lbFigure.style.animation = `lbSlide${dir > 0 ? 'InRight' : 'InLeft'} 0.22s ease forwards`;
+  preloadNeighbours(currentIdx);
 }
 
 document.querySelector('.lightbox__close').addEventListener('click', closeLightbox);
