@@ -334,7 +334,11 @@ function setAllRowSpans() {
 }
 
 let resizeTimer;
+let lastLayoutWidth = layoutWidth();
 window.addEventListener('resize', () => {
+  // Pinch-zoom and toolbar show/hide also fire resize: nothing to recompute then.
+  if (layoutWidth() === lastLayoutWidth) return;
+  lastLayoutWidth = layoutWidth();
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(setAllRowSpans, 150);
 }, { passive: true });
